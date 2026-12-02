@@ -6,9 +6,9 @@ Only the latest major release line and current stable version are supported with
 
 | Version | Supported          | Notes |
 | :-----: | :----------------: | :---- |
-| 2.x.x   | :white_check_mark: | **Latest (Fastest, async-powered, FastAPI & ONNX Runtime)** |
-| 1.10.x  | :warning:          | Legacy / Maintenance mode (Flask-based) |
-| < 1.10  | :x:                | Vulnerable / Unsupported |
+| 3.x.x   | :white_check_mark: | **Latest (Fastest with WebGPU, YOLO26, FastAPI & ONNX Runtime)** |
+| 2.0.0   | :warning:          | CPU Webcam Online, slower YOLO26 |
+| < 1.10  | :x:                | Unsupported legacy YOLOv12|
 
 ## 🐞 Reporting a Vulnerability
 
