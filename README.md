@@ -49,7 +49,7 @@ graph TD
     %% Define Nodes
     User((User))
     UI[Web UI / Frontend]
-    ModelSelection{Select YOLOv12 Model}
+    ModelSelection{Select YOLO Model}
     InputSelect{Select Data Source}
     
     %% Data Sources
@@ -228,4 +228,4 @@ This entire project is licensed under the **AGPL-3.0** to comply with the licens
 [![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ffdd00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://www.buymeacoffee.com/luongminhngoc)
 ---
 
-**Last Updated:** November 17, 2026 | **Status:** ✅ Production Ready
+**Last Updated:** December 2, 2026 | **Status:** ✅ Production Ready
