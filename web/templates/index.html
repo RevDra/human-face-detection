@@ -411,18 +411,18 @@
             </div>
         </div>
 
-        <!-- TAB WEBCAM -->
+        <!-- TAB WEBCAM (Hybrid: Browser-side WebGPU/WASM inference with onnxruntime-web) -->
         <div id="webcam-tab" class="tab-content">
             <div class="card">
-                <h2>Live Webcam Detection</h2>
+                <h2>Live Webcam Detection <span style="font-size: 0.6em; color: #4ecca3;">(WebGPU / WASM)</span></h2>
                 
                 <div id="webcamMessage" class="message"></div>
 
-                <div class="form-group">
-                    <label for="webcamModel">🤖 Select Model:</label>
-                    <select id="webcamModel">
-                         <option>Loading models...</option>
-                    </select>
+                <!-- Hidden select kept for loadModels() compatibility — always locked to nano -->
+                <input type="hidden" id="webcamModel" value="yolo26n">
+
+                <div id="webcamProviderInfo" style="margin-bottom: 15px; padding: 12px 16px; background: rgba(102,126,234,0.08); border-radius: 8px; font-size: 0.95em; color: #667eea;">
+                    ⏳ Inference engine not loaded yet. Click <strong>Start Detection</strong> to initialize.
                 </div>
 
                 <div class="button-group">
@@ -453,11 +453,15 @@
                         <span class="stat-value" id="webcamStatus">🔴 Inactive</span>
                     </div>
                     <div class="stat-row">
+                        <span class="stat-label">Inference Provider</span>
+                        <span class="stat-value" id="webcamProvider">—</span>
+                    </div>
+                    <div class="stat-row">
                         <span class="stat-label">Faces Detected</span>
                         <span class="stat-value" id="webcamFaces">0</span>
                     </div>
                     <div class="stat-row">
-                        <span class="stat-label">FPS (Client Smooth)</span>
+                        <span class="stat-label">FPS (Inference)</span>
                         <span class="stat-value" id="webcamFPS">0</span>
                     </div>
                     <div class="stat-row">
@@ -504,7 +508,7 @@
 
         <div class="footer text-center mt-5 py-4" style="border-top: 1px solid rgba(255,255,255,0.1);">
             <p class="mb-1 text-white-50">
-                🚀 YOLO26 Face Detection Web - Version 3.0.0 | Powered by <strong class="text-white">FastAPI</strong> & <strong class="text-white">Ultralytics</strong>
+                🚀 YOLO26 Face Detection Web - Version 3.1.0 | Powered by <strong class="text-white">FastAPI</strong> & <strong class="text-white">Ultralytics</strong>
             </p>
             <p class="mb-0 small text-muted">
                 2026 &copy; Developed by <a href="mailto:luongminhngoc0@gmail.com">Ngoc M. Luong</a> with ❤️
@@ -512,10 +516,14 @@
         </div>
     </div>
 
+<!-- onnxruntime-web CDN for browser-side WebGPU/WASM inference (webcam only) -->
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.all.min.js"></script>
 <script>
+    /* ===================================================================
+     *  GLOBAL STATE
+     * =================================================================== */
     let webcamStream = null;
     let webcamRunning = false;
-    let detectionInterval = null;
     let frameCount = 0;
     let startTime = null;
     let isProcessing = false; 
@@ -525,20 +533,169 @@
     const videoEl = document.getElementById('webcamVideo');
     const overlayCanvas = document.getElementById('webcamOverlay');
     const overlayCtx = overlayCanvas ? overlayCanvas.getContext('2d') : null;
-    const captureCanvas = document.createElement('canvas');
-    const captureCtx = captureCanvas.getContext('2d', { willReadFrequently: true });
-    const SEND_WIDTH = 480;
 
     let targetBoxes = [];
     let currentBoxes = [];
     let animationFrameId = null;
 
+    /* ===================================================================
+     *  ONNX Runtime Web — Browser-side inference state (webcam only)
+     * =================================================================== */
+    let ortSession = null;         // ort.InferenceSession
+    let ortActiveProvider = '—';   // 'webgpu' | 'wasm'
+    const MODEL_INPUT_W = 640;
+    const MODEL_INPUT_H = 640;
+    const CONF_THRESHOLD = 0.5;
+    const MODEL_URL = '/models/yolo26n-face.onnx';
+
+    // Single reusable offscreen canvas for letterbox preprocessing
+    const letterboxCanvas = document.createElement('canvas');
+    letterboxCanvas.width = MODEL_INPUT_W;
+    letterboxCanvas.height = MODEL_INPUT_H;
+    const letterboxCtx = letterboxCanvas.getContext('2d', { willReadFrequently: true });
+
+    /**
+     * Initialize ONNX Runtime Web session with WebGPU→WASM fallback.
+     * Returns the active execution provider name.
+     */
+    async function initOrtSession() {
+        if (ortSession) return ortActiveProvider;
+
+        const providerInfo = document.getElementById('webcamProviderInfo');
+        if (providerInfo) providerInfo.textContent = '⏳ Downloading YOLO26n model & initializing inference engine...';
+
+        // Try WebGPU first, then fall back to WASM
+        const providers = ['webgpu', 'wasm'];
+        let session = null;
+        let usedProvider = 'wasm';
+
+        for (const ep of providers) {
+            try {
+                console.log(`[ORT] Trying execution provider: ${ep}`);
+                const opts = { executionProviders: [ep] };
+                session = await ort.InferenceSession.create(MODEL_URL, opts);
+                usedProvider = ep;
+                console.log(`[ORT] ✅ Session created with provider: ${ep}`);
+                break;
+            } catch (err) {
+                console.warn(`[ORT] ⚠️ Provider '${ep}' failed:`, err.message || err);
+                session = null;
+            }
+        }
+
+        if (!session) {
+            throw new Error('Failed to create ONNX Runtime session with any provider');
+        }
+
+        ortSession = session;
+        ortActiveProvider = usedProvider;
+
+        const providerLabel = usedProvider === 'webgpu' ? '🚀 WebGPU' : '🔧 WASM (CPU)';
+        if (providerInfo) providerInfo.innerHTML = `✅ Inference engine ready — Provider: <strong>${providerLabel}</strong>`;
+        const providerStat = document.getElementById('webcamProvider');
+        if (providerStat) providerStat.textContent = providerLabel;
+
+        return usedProvider;
+    }
+
+    /**
+     * Preprocess a video frame into a letterboxed Float32 tensor [1,3,640,640].
+     * Reuses the single offscreen canvas to avoid allocations per frame.
+     * Returns { tensor, scale, padX, padY, origW, origH }.
+     */
+    function preprocessFrame(videoElement) {
+        const origW = videoElement.videoWidth;
+        const origH = videoElement.videoHeight;
+
+        const scale = Math.min(MODEL_INPUT_W / origW, MODEL_INPUT_H / origH);
+        const newW = Math.round(origW * scale);
+        const newH = Math.round(origH * scale);
+        const padX = Math.floor((MODEL_INPUT_W - newW) / 2);
+        const padY = Math.floor((MODEL_INPUT_H - newH) / 2);
+
+        // Fill with gray (114/255) letterbox background
+        letterboxCtx.fillStyle = 'rgb(114,114,114)';
+        letterboxCtx.fillRect(0, 0, MODEL_INPUT_W, MODEL_INPUT_H);
+        // Draw resized frame into center
+        letterboxCtx.drawImage(videoElement, padX, padY, newW, newH);
+
+        // Extract pixel data
+        const imageData = letterboxCtx.getImageData(0, 0, MODEL_INPUT_W, MODEL_INPUT_H);
+        const pixels = imageData.data; // RGBA flat array
+
+        // Convert to CHW float32 RGB normalized [0,1]
+        const totalPixels = MODEL_INPUT_W * MODEL_INPUT_H;
+        const float32Data = new Float32Array(3 * totalPixels);
+        for (let i = 0; i < totalPixels; i++) {
+            const srcIdx = i * 4;
+            float32Data[i]                   = pixels[srcIdx]     / 255.0; // R
+            float32Data[i + totalPixels]     = pixels[srcIdx + 1] / 255.0; // G
+            float32Data[i + 2 * totalPixels] = pixels[srcIdx + 2] / 255.0; // B
+        }
+
+        const tensor = new ort.Tensor('float32', float32Data, [1, 3, MODEL_INPUT_H, MODEL_INPUT_W]);
+        return { tensor, scale, padX, padY, origW, origH };
+    }
+
+    /**
+     * Postprocess NMS-free output (1, 300, 6) → array of {x1,y1,w,h,conf}
+     * scaled to the display canvas dimensions.
+     */
+    function postprocessDetections(outputData, scale, padX, padY, origW, origH, displayW, displayH) {
+        const boxes = [];
+        const numDets = 300;
+        const invScale = 1.0 / scale;
+
+        // Compute how the video maps to the display container (object-fit: cover)
+        const renderScale = Math.max(displayW / origW, displayH / origH);
+        const renderedW = origW * renderScale;
+        const renderedH = origH * renderScale;
+        const offsetX = (displayW - renderedW) / 2;
+        const offsetY = (displayH - renderedH) / 2;
+
+        for (let i = 0; i < numDets; i++) {
+            const base = i * 6;
+            const score = outputData[base + 4];
+            if (score < CONF_THRESHOLD) continue;
+
+            // Convert from letterbox coordinates back to original image space
+            let x1 = (outputData[base]     - padX) * invScale;
+            let y1 = (outputData[base + 1] - padY) * invScale;
+            let x2 = (outputData[base + 2] - padX) * invScale;
+            let y2 = (outputData[base + 3] - padY) * invScale;
+
+            // Clamp to original image bounds
+            x1 = Math.max(0, Math.min(origW, x1));
+            y1 = Math.max(0, Math.min(origH, y1));
+            x2 = Math.max(0, Math.min(origW, x2));
+            y2 = Math.max(0, Math.min(origH, y2));
+
+            const w = x2 - x1;
+            const h = y2 - y1;
+            if (w < 1 || h < 1) continue;
+
+            // Map to display canvas coordinates
+            boxes.push({
+                x1: x1 * renderScale + offsetX,
+                y1: y1 * renderScale + offsetY,
+                w:  w  * renderScale,
+                h:  h  * renderScale,
+                conf: score,
+            });
+        }
+
+        return boxes;
+    }
+
+    /* ===================================================================
+     *  LOAD MODELS for Image & Video selectors only (webcam uses fixed nano)
+     * =================================================================== */
     document.addEventListener('DOMContentLoaded', loadModels);
     async function loadModels() {
         try {
             const response = await fetch('/api/models');
             const models = await response.json();
-            const selectors = ['imageModel', 'videoModel', 'webcamModel'];
+            const selectors = ['imageModel', 'videoModel'];
             
             selectors.forEach(id => {
                 const select = document.getElementById(id);
@@ -550,7 +707,6 @@
                     option.text = info.label || `${key.toUpperCase()} - ${info.description}`;
                     if (id === 'imageModel' && key === 'large') option.selected = true;
                     if (id === 'videoModel' && key === 'small') option.selected = true;
-                    if (id === 'webcamModel' && key === 'nano') option.selected = true;
                     select.appendChild(option);
                 }
             });
@@ -627,7 +783,15 @@
             const stopBtn = document.querySelector('#stopWebcamBtn');
             const statusIndicator = document.getElementById('webcamStatus');
             const statusDot = document.getElementById('statusIndicator');
-            
+
+            startBtn.disabled = true;
+
+            // 1) Initialize onnxruntime-web session (downloads model on first call)
+            showMessage('webcamMessage', '⏳ Loading YOLO26n model for browser inference...', 'info');
+            await initOrtSession();
+            showMessage('webcamMessage', '', '');
+
+            // 2) Open camera
             webcamStream = await navigator.mediaDevices.getUserMedia({ 
                 video: { width: 640, height: 480 },
                 audio: false 
@@ -636,7 +800,6 @@
             videoEl.srcObject = webcamStream;
             webcamRunning = true;
             isProcessing = false;
-            startBtn.disabled = true;
             stopBtn.disabled = false;
             if (statusIndicator) statusIndicator.textContent = '🟢 Active';
             if (statusDot) {
@@ -647,8 +810,10 @@
             startDetectionLoop();
             renderOverlayLoop();
         } catch (error) {
-            alert('Error accessing camera: ' + error.message);
-            console.error('Camera error:', error);
+            const startBtn = document.querySelector('#startWebcamBtn');
+            startBtn.disabled = false;
+            showMessage('webcamMessage', 'Error: ' + error.message, 'error');
+            console.error('Webcam/ORT init error:', error);
         }
     }
 
@@ -657,10 +822,6 @@
             webcamStream.getTracks().forEach(track => track.stop());
         }
         webcamRunning = false;
-        if (detectionInterval) {
-            clearTimeout(detectionInterval);
-            detectionInterval = null;
-        }
         if (animationFrameId) cancelAnimationFrame(animationFrameId);
 
         const startBtn = document.querySelector('#startWebcamBtn');
@@ -686,88 +847,73 @@
         isProcessing = false;
     }
 
+    /**
+     * Client-side inference loop using onnxruntime-web.
+     * Only processes the latest frame; skips if previous inference is still running.
+     * Properly disposes tensors after each inference to prevent GPU/RAM leaks.
+     */
     function startDetectionLoop() {
         startTime = Date.now();
-        const MIN_INTERVAL_MS = 65; 
 
         async function webcamTick() {
             if (!webcamRunning) return;
 
-            if (videoEl.readyState !== videoEl.HAVE_ENOUGH_DATA || isProcessing) {
-                detectionInterval = setTimeout(webcamTick, 25);
+            if (videoEl.readyState !== videoEl.HAVE_ENOUGH_DATA || isProcessing || !ortSession) {
+                requestAnimationFrame(webcamTick);
                 return;
             }
 
             isProcessing = true;
-            const tickStart = performance.now();
-            const model = document.getElementById('webcamModel').value;
+            let inputTensor = null;
+            let results = null;
 
             try {
-                const scale = SEND_WIDTH / videoEl.videoWidth;
-                captureCanvas.width = SEND_WIDTH;
-                captureCanvas.height = Math.round(videoEl.videoHeight * scale);
-                captureCtx.drawImage(videoEl, 0, 0, captureCanvas.width, captureCanvas.height);
+                // Preprocess: letterbox to 640x640 on reusable offscreen canvas
+                const { tensor, scale, padX, padY, origW, origH } = preprocessFrame(videoEl);
+                inputTensor = tensor;
 
-                const blob = await new Promise(resolve =>
-                    captureCanvas.toBlob(resolve, 'image/jpeg', 0.65)
+                // Run inference
+                const inputName = ortSession.inputNames[0];
+                const feeds = { [inputName]: inputTensor };
+                results = await ortSession.run(feeds);
+
+                // Postprocess NMS-free output (1, 300, 6)
+                const outputName = ortSession.outputNames[0];
+                const outputTensor = results[outputName];
+                const outputData = outputTensor.data; // Float32Array
+
+                const displayWidth = videoEl.clientWidth;
+                const displayHeight = videoEl.clientHeight;
+
+                const detectedBoxes = postprocessDetections(
+                    outputData, scale, padX, padY, origW, origH, displayWidth, displayHeight
                 );
 
-                if (blob && webcamRunning) {
-                    const formData = new FormData();
-                    formData.append('file', blob, 'webcam.jpg');
-                    formData.append('model', model);
-                    formData.append('confidence', '0.5');
+                // Update stats
+                frameCount++;
+                const elapsed = Math.max(0.001, (Date.now() - startTime) / 1000);
+                const fps = (frameCount / elapsed).toFixed(1);
 
-                    const response = await fetch('/api/webcam-frame', {
-                        method: 'POST',
-                        body: formData
-                    });
-                    const data = await response.json();
+                targetBoxes = detectedBoxes;
+                document.getElementById('webcamFaces').textContent = detectedBoxes.length;
+                document.getElementById('webcamFPS').textContent = fps;
+                document.getElementById('webcamDuration').textContent = elapsed.toFixed(1) + 's';
 
-                    if (data.success && webcamRunning) {
-                        frameCount++;
-                        const elapsed = Math.max(0.001, (Date.now() - startTime) / 1000);
-                        const fps = (frameCount / elapsed).toFixed(1);
-
-                        const faceCount = data.num_faces !== undefined
-                            ? data.num_faces
-                            : (data.detections.count || 0);
-                        document.getElementById('webcamFaces').textContent = faceCount;
-                        document.getElementById('webcamFPS').textContent = fps;
-                        document.getElementById('webcamDuration').textContent = elapsed.toFixed(1) + 's';
-
-                        const displayWidth = videoEl.clientWidth;
-                        const displayHeight = videoEl.clientHeight;
-                        const nativeWidth = videoEl.videoWidth || 640;
-                        const nativeHeight = videoEl.videoHeight || 480;
-
-                        const renderScale = Math.max(displayWidth / nativeWidth, displayHeight / nativeHeight);
-                        const renderedW = nativeWidth * renderScale;
-                        const renderedH = nativeHeight * renderScale;
-                        const offsetX = (displayWidth - renderedW) / 2;
-                        const offsetY = (displayHeight - renderedH) / 2;
-
-                        const boxesArr = data.detections.boxes || data.detections;
-                        const scaleX = renderedW / data.frame_width;
-                        const scaleY = renderedH / data.frame_height;
-
-                        targetBoxes = boxesArr.map(b => ({
-                            x1: b.x1 * scaleX + offsetX,
-                            y1: b.y1 * scaleY + offsetY,
-                            w: b.w * scaleX,
-                            h: b.h * scaleY,
-                            conf: b.conf !== undefined ? b.conf : b.confidence
-                        }));
+            } catch (err) {
+                console.error('WebGPU/WASM inference error:', err);
+            } finally {
+                // Dispose tensors to prevent GPU/RAM leaks
+                if (inputTensor) {
+                    try { inputTensor.dispose(); } catch (_) {}
+                }
+                if (results) {
+                    for (const key of Object.keys(results)) {
+                        try { results[key].dispose(); } catch (_) {}
                     }
                 }
-            } catch (err) {
-                console.error('Webcam frame fetch error:', err);
-            } finally {
                 isProcessing = false;
                 if (webcamRunning) {
-                    const rpcDuration = performance.now() - tickStart;
-                    const nextDelay = Math.max(10, MIN_INTERVAL_MS - rpcDuration);
-                    detectionInterval = setTimeout(webcamTick, nextDelay);
+                    requestAnimationFrame(webcamTick);
                 }
             }
         }

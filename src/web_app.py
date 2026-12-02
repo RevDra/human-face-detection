@@ -75,6 +75,36 @@ app = FastAPI(
 if STATIC_FOLDER.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_FOLDER)), name="static")
 
+# ---------------------------------------------------------------------------
+# Serve the Nano ONNX model as a cacheable static asset for browser-side
+# WebGPU / WASM inference (webcam hybrid mode).  Only the nano model is
+# exposed; image/video flows continue to use all backend models unchanged.
+# ---------------------------------------------------------------------------
+MODELS_FOLDER = BASE_DIR / "models"
+
+
+@app.get("/models/{filename:path}")
+async def serve_model_file(filename: str) -> Response:
+    """Serve ONNX model files with aggressive browser caching for webcam inference."""
+    clean_name = Path(filename).name
+    if clean_name != "yolo26n-face.onnx":
+        return JSONResponse({"error": "Model not available for download"}, status_code=404)
+
+    model_path = MODELS_FOLDER / clean_name
+    if not model_path.exists():
+        return JSONResponse({"error": "Model file not found"}, status_code=404)
+
+    return FileResponse(
+        path=str(model_path),
+        media_type="application/octet-stream",
+        filename=clean_name,
+        headers={
+            "Cache-Control": "public, max-age=604800, immutable",
+            "Access-Control-Allow-Origin": "*",
+        },
+    )
+
+
 templates = Jinja2Templates(directory=str(TEMPLATE_FOLDER))
 
 AVAILABLE_MODELS = {
